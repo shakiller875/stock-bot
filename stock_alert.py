@@ -12,7 +12,8 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 
-MAX_STOCKS = 30
+PER_AVERAGE = 10   # stocks shown for each moving average
+EXCLUDE = {"PTC"}  # agreed to be acquired, price barely moves
 MAX_ABOVE = 0.03   # up to 3% above the 50 / 150 / 200 day average
 STOP_ATR = 1.5     # stop = price - 1.5 * ATR
 TARGET_ATR = 3.0   # target = price + 3 * ATR
@@ -74,6 +75,8 @@ def indicators(df):
     out["dist"] = near.min(axis=1)  # empty = not close to any average
     out["avg"] = near.fillna(9).idxmin(axis=1)
     out["rsi"] = rsi
+    for n in (50, 150, 200):
+        out[f"d{n}"] = near[n]
     checks = [
         (20, (c > s50) & (c > s150) & (c > s200), "מעל 3 הממוצעים"),
         (20, (s50 > s150) & (s150 > s200), "ממוצעים בסדר עולה"),
@@ -124,13 +127,20 @@ def pick(frames):
     last_date = max(f.index[-1] for f in frames.values())
     rows = []
     for t, df in frames.items():
-        if df.index[-1] != last_date or len(df) < 200:
+        if t in EXCLUDE or df.index[-1] != last_date or len(df) < 200:
             continue
         r = indicators(df).iloc[-1]
         if pd.notna(r["dist"]):
             rows.append((t, r))
     rows.sort(key=lambda x: (-x[1]["score"], x[1]["dist"]))
-    return last_date, len(rows), rows[:MAX_STOCKS]
+    # 200 and 150 choose first (fewer candidates); no stock appears twice
+    groups, used = {}, set()
+    for n in (200, 150, 50):
+        near = [(t, r) for t, r in rows if t not in used and pd.notna(r[f"d{n}"])]
+        near.sort(key=lambda x: (-x[1]["score"], x[1][f"d{n}"]))
+        groups[n] = near[:PER_AVERAGE]
+        used.update(t for t, _ in groups[n])
+    return last_date, len(rows), groups
 
 
 def tracking_summary(history, frames):
@@ -165,23 +175,27 @@ def load_history():
 
 
 def build_alert(spy, frames, history, earnings=earnings_note):
-    last_date, total, rows = pick(frames)
+    last_date, total, groups = pick(frames)
     today = dt.date.today()
-    lines = [f"סגירת {last_date:%d/%m/%Y}. עברו את הסינון: {total}, מוצגות {len(rows)}."]
+    lines = [f"סגירת {last_date:%d/%m/%Y}. עברו את הסינון: {total}, מוצגות {sum(map(len, groups.values()))}."]
     if market_ok(spy).iloc[-1]:
         lines.append("✅ השוק: S&P 500 מעל ממוצע 200")
     else:
         lines.append("⛔ אזהרה: S&P 500 מתחת לממוצע 200. עדיף לא להיכנס או לצמצם.")
     new = []
-    for i, (t, r) in enumerate(rows, 1):
-        price, stop, target = r["Close"], r["Close"] - STOP_ATR * r["atr"], r["Close"] + TARGET_ATR * r["atr"]
-        reasons = ", ".join(n for n in REASONS if r[n])
-        lines.append(
-            f"\n{i}. {t} {price:.2f}$ | ציון {r['score']}% {label(r['score'])} {earnings(t, today)}\n"
-            f"סטופ {stop:.2f}$ | יעד {target:.2f}$\n"
-            f"+{r['dist']:.1%} מממוצע {r['avg']} | {reasons}"
-        )
-        new.append((f"{last_date:%Y-%m-%d}", t, round(price, 2), int(r["score"]), round(stop, 2), round(target, 2)))
+    for n in (50, 150, 200):
+        rows = groups[n]
+        lines.append(f"\n━━ ממוצע {n}: {len(rows)} מניות ━━")
+        for i, (t, r) in enumerate(rows, 1):
+            price = r["Close"]
+            stop, target = price - STOP_ATR * r["atr"], price + TARGET_ATR * r["atr"]
+            reasons = ", ".join(name for name in REASONS if r[name])
+            lines.append(
+                f"\n{i}. {t} {price:.2f}$ | ציון {r['score']}% {label(r['score'])} {earnings(t, today)}\n"
+                f"סטופ {stop:.2f}$ | יעד {target:.2f}$\n"
+                f"+{r[f'd{n}']:.1%} מממוצע {n} | {reasons}"
+            )
+            new.append((f"{last_date:%Y-%m-%d}", t, round(price, 2), int(r["score"]), round(stop, 2), round(target, 2)))
     summary = tracking_summary(history, frames)
     lines.append("\n📊 מעקב אחרי התראות קודמות:\n" + ("\n".join(summary) or "עוד אין מספיק ימים."))
     lines.append("\nהציון אינו סיכוי לרווח. לא ייעוץ השקעות.")
