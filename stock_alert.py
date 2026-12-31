@@ -191,17 +191,17 @@ def build_alert(spy, frames, history, earnings=earnings_note):
 
 
 # ---------- backtest ----------
-def simulate(df, i, spy):
+def simulate(df, i, spy, hold=HOLD_DAYS, levels=True):
     """Buy at the open after day i. Returns (exit index, return, SPY return) or None."""
-    if i + HOLD_DAYS >= len(df):
+    if i + hold >= len(df):
         return None
     o, h, low, c = (df[k].values for k in ("Open", "High", "Low", "Close"))
     entry = o[i + 1]
-    stop = c[i] - STOP_ATR * df["atr"].values[i]
-    target = c[i] + TARGET_ATR * df["atr"].values[i]
+    stop = c[i] - STOP_ATR * df["atr"].values[i] if levels else 0
+    target = c[i] + TARGET_ATR * df["atr"].values[i] if levels else float("inf")
     if entry <= stop or entry >= target:  # gapped past the levels: no trade
         return None
-    for j in range(i + 1, i + 1 + HOLD_DAYS):
+    for j in range(i + 1, i + 1 + hold):
         if low[j] <= stop:  # pessimistic: stop is checked first
             price = min(stop, o[j])
             break
@@ -215,7 +215,8 @@ def simulate(df, i, spy):
     return j, price / entry - 1 - COST, spy_ret
 
 
-def run_group(data, candidates, spy):
+def run_group(data, candidates, spy, hold, levels):
+    """Returns a DataFrame of trades: day, stock return, SPY return over the same days."""
     busy, trades = {}, []
     for day, group in candidates.groupby("day"):
         bought = 0
@@ -224,16 +225,18 @@ def run_group(data, candidates, spy):
                 break
             if busy.get(row.ticker, -1) >= row.i:  # already holding it
                 continue
-            result = simulate(data[row.ticker], row.i, spy)
+            result = simulate(data[row.ticker], row.i, spy, hold, levels)
             if result:
                 busy[row.ticker] = result[0]
-                trades.append(result[1:])
+                trades.append((day,) + result[1:])
                 bought += 1
-    if not trades:
+    return pd.DataFrame(trades, columns=["day", "ret", "spy"])
+
+
+def describe(t):
+    if t.empty:
         return "אין עסקאות"
-    t = pd.DataFrame(trades, columns=["ret", "spy"])
-    return (f"{len(t)} עסקאות, {(t.ret > 0).mean():.0%} ברווח, ממוצע לעסקה {t.ret.mean():+.2%} "
-            f"(S&P באותם ימים {t.spy.mean():+.2%})")
+    return f"מניות {t.ret.mean():+.2%} | S&P {t.spy.mean():+.2%} | ברווח {(t.ret > 0).mean():.0%}"
 
 
 def backtest(spy, frames):
@@ -245,17 +248,15 @@ def backtest(spy, frames):
         c = data[t][["score", "dist"]].assign(i=range(len(df)), ticker=t, day=df.index)
         parts.append(c.dropna(subset=["dist"]))
     cand = pd.concat(parts, ignore_index=True)
-    good = market_ok(spy)
-    lines = [f"בדיקת עבר {cand.day.min():%m/%Y} עד {cand.day.max():%m/%Y}",
-             f"עד {TOP_PER_DAY} מניות ביום, החזקה עד {HOLD_DAYS} ימים, עלות {COST:.1%}"]
-    groups = [("ציון 75+", cand[cand.score >= 75]),
-              ("ציון 55-74", cand[(cand.score >= 55) & (cand.score < 75)]),
-              ("ציון מתחת ל-55", cand[cand.score < 55]),
-              ("ציון 75+ רק כשהשוק מעל ממוצע 200",
-               cand[(cand.score >= 75) & cand.day.map(good).fillna(False).astype(bool)])]
-    for name, group in groups:
-        lines.append(f"\n{name}:\n{run_group(data, group, spy)}")
-    lines.append("\nהתוצאה אופטימית: נבדקו רק מניות שנמצאות היום במדד. דוחות לא נלקחו בחשבון.")
+    strong = cand[cand.score >= 75]
+    lines = [f"בדיקת החזקה {cand.day.min():%m/%Y} עד {cand.day.max():%m/%Y}",
+             f"ציון 75+, ממוצע לעסקה אחרי עלות {COST:.1%}"]
+    for levels, title in ((True, "עם סטופ ויעד"), (False, "בלי סטופ ויעד")):
+        for hold in (10, 20, 60):
+            t = run_group(data, strong, spy, hold, levels)
+            early, late = t[t.day < "2024-01-01"], t[t.day >= "2024-01-01"]
+            lines.append(f"\n{title}, {hold} ימים:\nעד 2023: {describe(early)}\nמ-2024: {describe(late)}")
+    lines.append("\nהתוצאה אופטימית: נבדקו רק מניות שנמצאות היום במדד.")
     return "\n".join(lines)
 
 
